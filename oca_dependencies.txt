@@ -1,0 +1,3 @@
+# Dependencies on other OCA repositories
+# Repo: account-reconcile  (provides account_statement_base)
+account-reconcile
