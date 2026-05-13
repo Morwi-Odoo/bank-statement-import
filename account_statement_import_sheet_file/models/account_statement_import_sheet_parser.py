@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
-from io import StringIO
+from io import BytesIO, StringIO
 from os import path
 
 from odoo import api, models
@@ -33,6 +33,48 @@ except ImportError:
         "chardet library not found, please install it "
         "from http://pypi.python.org/pypi/chardet"
     )
+
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
+    _logger.warning("openpyxl library not found; .xlsx import will not work")
+
+
+class _OpenpyxlSheetAdapter:
+    """Adapts an openpyxl worksheet to the xlrd sheet API used by the parser.
+
+    Dates are returned as Python datetime objects directly, so cell_type never
+    signals XL_CELL_DATE and the xldate_as_datetime conversion is skipped.
+    """
+
+    def __init__(self, worksheet):
+        self._rows = list(worksheet.iter_rows(values_only=True))
+        self.nrows = len(self._rows)
+
+    def row_values(self, rowx):
+        if rowx >= self.nrows:
+            return []
+        return [("" if v is None else v) for v in self._rows[rowx]]
+
+    def row_len(self, rowx):
+        if rowx >= self.nrows:
+            return 0
+        return len(self._rows[rowx])
+
+    def cell_type(self, rowx, colx):
+        # Never return XL_CELL_DATE: openpyxl already yields datetime objects
+        # so no xldate conversion is needed.
+        return 0
+
+    def cell_value(self, rowx, colx):
+        if rowx >= self.nrows:
+            return ""
+        row = self._rows[rowx]
+        if colx >= len(row):
+            return ""
+        v = row[colx]
+        return "" if v is None else v
 
 
 class AccountStatementImportSheetParser(models.TransientModel):
@@ -149,36 +191,59 @@ class AccountStatementImportSheetParser(models.TransientModel):
 
     def _parse_lines(self, mapping, data_file, currency_code):
         columns = dict()
-        try:
-            workbook = xlrd.open_workbook(
-                file_contents=data_file,
-                encoding_override=(
-                    mapping.file_encoding if mapping.file_encoding else None
-                ),
-            )
-            csv_or_xlsx = (
-                workbook,
-                workbook.sheet_by_index(0),
-            )
-        except xlrd.XLRDError:
-            csv_options = {}
-            csv_delimiter = mapping._get_column_delimiter_character()
-            if csv_delimiter:
-                csv_options["delimiter"] = csv_delimiter
-            if mapping.quotechar:
-                csv_options["quotechar"] = mapping.quotechar
+        # XLSX files are ZIP archives (magic bytes PK\x03\x04).
+        # xlrd >= 2.0 dropped XLSX support, so we handle them with openpyxl.
+        if data_file[:4] == b"PK\x03\x04":
+            if not openpyxl:
+                raise UserError(
+                    self.env._(
+                        "The openpyxl library is required to import .xlsx files. "
+                        "Please install it with: pip install openpyxl"
+                    )
+                )
             try:
-                decoded_file = data_file.decode(mapping.file_encoding or "utf-8")
-            except UnicodeDecodeError:
-                # Try auto guessing the format
-                detected_encoding = chardet.detect(data_file).get("encoding", False)
-                if not detected_encoding:
-                    raise UserError(
-                        self.env._("No valid encoding was found for the attached file")
-                    ) from None
-                decoded_file = data_file.decode(detected_encoding)
-            csv_or_xlsx = reader(StringIO(decoded_file), **csv_options)
+                wb = openpyxl.load_workbook(BytesIO(data_file), data_only=True)
+                csv_or_xlsx = (None, _OpenpyxlSheetAdapter(wb.active))
+            except Exception as exc:
+                raise UserError(
+                    self.env._("Could not open the .xlsx file: %s") % str(exc)
+                ) from exc
+        else:
+            try:
+                workbook = xlrd.open_workbook(
+                    file_contents=data_file,
+                    encoding_override=(
+                        mapping.file_encoding if mapping.file_encoding else None
+                    ),
+                )
+                csv_or_xlsx = (
+                    workbook,
+                    workbook.sheet_by_index(0),
+                )
+            except xlrd.XLRDError:
+                csv_options = {}
+                csv_delimiter = mapping._get_column_delimiter_character()
+                if csv_delimiter:
+                    csv_options["delimiter"] = csv_delimiter
+                if mapping.quotechar:
+                    csv_options["quotechar"] = mapping.quotechar
+                try:
+                    decoded_file = data_file.decode(mapping.file_encoding or "utf-8")
+                except UnicodeDecodeError:
+                    # Try auto guessing the format
+                    detected_encoding = chardet.detect(data_file).get(
+                        "encoding", False
+                    )
+                    if not detected_encoding:
+                        raise UserError(
+                            self.env._(
+                                "No valid encoding was found for the attached file"
+                            )
+                        ) from None
+                    decoded_file = data_file.decode(detected_encoding)
+                csv_or_xlsx = reader(StringIO(decoded_file), **csv_options)
         header = self.parse_header(csv_or_xlsx, mapping)
+        _logger.debug("Sheet import — header (first 10): %s", header[:10])
 
         # NOTE no seria necesario debit_column y credit_column ya que tenemos los
         # respectivos campos related
@@ -186,6 +251,10 @@ class AccountStatementImportSheetParser(models.TransientModel):
             columns[column_name] = self._get_column_indexes(
                 header, column_name, mapping
             )
+        _logger.debug(
+            "Sheet import — column indexes: %s",
+            {k: v for k, v in columns.items() if v},
+        )
         data = csv_or_xlsx, data_file
         return self._parse_rows(mapping, currency_code, data, columns)
 
@@ -239,6 +308,11 @@ class AccountStatementImportSheetParser(models.TransientModel):
                 values = list(row)
             if mapping.skip_empty_lines and not any(values):
                 continue
+
+            if index == label_line:
+                _logger.debug(
+                    "Sheet import — first data row values (first 10): %s", values[:10]
+                )
 
             timestamp = self._get_values_from_column(
                 values, columns, "timestamp_column"
@@ -336,7 +410,19 @@ class AccountStatementImportSheetParser(models.TransientModel):
                 continue
 
             if isinstance(timestamp, str):
-                timestamp = datetime.strptime(timestamp, mapping.timestamp_format)
+                try:
+                    timestamp = datetime.strptime(timestamp, mapping.timestamp_format)
+                except ValueError as exc:
+                    raise UserError(
+                        self.env._(
+                            "Cannot parse date '%(value)s' with format '%(fmt)s' "
+                            "(row %(row)d). Check the timestamp column and format "
+                            "in your mapping.",
+                            value=timestamp,
+                            fmt=mapping.timestamp_format,
+                            row=index,
+                        )
+                    ) from exc
                 if timestamp.year == 1900:
                     # No year indicated, so put the current or previous one depending
                     # on the current month (i.e. in January, importing December)
@@ -482,17 +568,17 @@ class AccountStatementImportSheetParser(models.TransientModel):
     def _parse_decimal(self, value, mapping):
         if isinstance(value, Decimal):
             return float(value)
-        elif isinstance(value, float):
-            return value
+        elif isinstance(value, (float, int)):
+            return float(value)
         thousands, decimal = mapping._get_float_separators()
         # Remove all characters except digits, thousands separator,
         # decimal separator, and signs
-        value = (
-            re.sub(
-                r"[^\d\-+" + re.escape(thousands) + re.escape(decimal) + "]+", "", value
-            )
-            or "0"
+        value = re.sub(
+            r"[^\d\-+" + re.escape(thousands) + re.escape(decimal) + "]+", "", value
         )
+        # If nothing but signs remain (e.g. a bare '-' meaning zero), treat as 0
+        if not re.search(r"\d", value):
+            value = "0"
         value = value.replace(thousands, "")
         float_separator = "."
         if decimal:
